@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "palm-stearin-batch"
+version = "1.0.0"
+description = "Batch-invariant micro-batch gradient accumulation and exact rational tower aggregation for palm kernel oil fractionation crystallizers."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+palm-stearin-batch = "palm_stearin_batch.cli:main"
