@@ -183,14 +183,24 @@ class StearinMomentNormalizer:
         readings: Iterable[SlurryReading],
         rule_revision: int | None = None,
         stratify_by_slot: bool = False,
+        consume_input: bool = False,
     ) -> NormalizationResult:
-        """Fit exact median-anchored moments and normalize all readings deterministically."""
+        """Fit exact median-anchored moments and normalize all readings deterministically.
+
+        When ``consume_input`` is True and a list is supplied, it is sorted in place and
+        treated as owned by this method, avoiding a duplicate list during large-lot
+        finalization while preserving identical outputs.
+        """
         rev = self._rule_revision if rule_revision is None else rule_revision
         if rev != self._rule_revision:
             raise ValueError(
                 f"Revision mismatch in fit_and_transform: expected {self._rule_revision}, got {rev}"
             )
-        ordered = sorted(readings, key=lambda r: r.canonical_key())
+        if consume_input and isinstance(readings, list):
+            readings.sort(key=lambda r: r.canonical_key())
+            ordered = readings
+        else:
+            ordered = sorted(readings, key=lambda r: r.canonical_key())
         grouped: dict[str, list[SlurryReading]] = {}
         if not ordered:
             empty = self.fit_stratum("global", (), rule_revision=rev)
@@ -208,15 +218,31 @@ class StearinMomentNormalizer:
         stats_map: dict[str, StratumStats] = {}
         for key in sorted(grouped):
             stats_map[key] = self.fit_stratum(key, grouped[key], rule_revision=rev)
+        # Stratum moments are captured; the grouped raw-reading references can be released so
+        # the transform peak holds the raw ordered list plus only the emerging normalized set.
+        grouped.clear()
 
-        normalized_list = [
-            self.transform_reading(
-                item,
-                stats_map[item.batch_slot if stratify_by_slot else "global"],
-            )
-            for item in ordered
-        ]
-        normalized_tuple = tuple(normalized_list)
+        if consume_input and isinstance(ordered, list):
+            # Reuse the same backing list: replace each raw SlurryReading in place with its
+            # NormalizedReading, so raw and normalized per-reading objects never coexist as
+            # two full collections during large-lot finalization.
+            for idx, item in enumerate(ordered):
+                ordered[idx] = self.transform_reading(
+                    item,
+                    stats_map[item.batch_slot if stratify_by_slot else "global"],
+                )
+            normalized_tuple = tuple(ordered)
+            del ordered
+        else:
+            normalized_list = [
+                self.transform_reading(
+                    item,
+                    stats_map[item.batch_slot if stratify_by_slot else "global"],
+                )
+                for item in ordered
+            ]
+            normalized_tuple = tuple(normalized_list)
+            del normalized_list
         return NormalizationResult(
             rule_revision=rev,
             stats_by_stratum=stats_map,

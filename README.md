@@ -23,6 +23,8 @@ Execute the built-in CLI workflows locally:
 ```bash
 PYTHONPATH=src python3 -m palm_stearin_batch demo
 PYTHONPATH=src python3 -m palm_stearin_batch bench --items 400 --batches 10
+PYTHONPATH=src python3 -m palm_stearin_batch resume-demo --items 60 --fragment-size 20
+PYTHONPATH=src python3 -m palm_stearin_batch resume-bench --items 1000 --fragment-size 128
 PYTHONPATH=src python3 -m palm_stearin_batch fault-replay
 PYTHONPATH=src python3 -m palm_stearin_batch serve --host 127.0.0.1 --port 8000
 ```
@@ -32,6 +34,7 @@ PYTHONPATH=src python3 -m palm_stearin_batch serve --host 127.0.0.1 --port 8000
 The engine isolates seven domain subpackages under `src/palm_stearin_batch/` in a strict acyclic graph:
 
 - `crystallizer_intake`: Multi-tower slurry ingestion, causal timestamp cutoff, drain/flush padding mask removal, non-finite sentinel filtering, canonical `(tower_code, batch_slot, reading_id)` sorting, and hash-based shard partitioning.
+- `resume_batch_session`: Resumable, out-of-order, shard-safe batch reporting. Fragments are filtered and persisted to the WAL ledger without advancing the rule revision, then reassembled at finalization and booked through the shared whole-batch path so interrupted retries and shuffled fragments produce identical yields. Includes the deterministic system-selected batching planner and booking-basis evidence.
 - `stearin_moment_norm`: Median-anchored offset-invariant standardization for `iodine_value`, `jacket_delta_c`, `agitation_rpm`, and `slurry_viscosity_cp`, with zero-spread and empty-stratum safe defaults.
 - `tower_shard_merge`: Exact `fractions.Fraction` rational accumulator producing fixed 12-decimal summaries independent of item arrival order, micro-batch framing, or shard split, plus lossless late-lot retraction subtraction.
 - `fraction_grad_sched`: Momentum-damped micro-batch gradient accumulation with coordinate and norm clipping, step-decay learning rate schedule, revision fencing, and staged-buffer flush on rollback.
@@ -48,9 +51,14 @@ Runtime defaults live in `config/defaults.json` and can be overridden via `--con
 - `GET /healthz` — liveness check and active rule revision
 - `GET /routes` — registered endpoint catalog
 - `POST /api/v1/slurry/commit` — ingest, gate, train, and atomically commit a slurry lot
+- `POST /api/v1/slurry/session/open` — open a resumable, revision-fenced sharded session
+- `POST /api/v1/slurry/session/stage` — stage one filtered fragment without advancing revisions
+- `POST /api/v1/slurry/session/finalize` — reassemble fragments and book the lot at whole-batch parity
+- `GET /api/v1/slurry/session/status?lot_key=...` — inspect session, fragments, and rejection totals
 - `GET /api/v1/store/snapshot` — inspect SQLite WAL ledger, rational tower summary, weights, and gate policy
-- `POST /api/v1/store/rollback` — roll back to an earlier rule revision and fence downstream modules
+- `POST /api/v1/store/rollback` — roll back to an earlier rule revision and fence downstream modules and open sessions
 - `POST /api/v1/audit/parity` — execute six-mode numerical parity verification
+- `POST /api/v1/audit/resume-parity` — verify fragmented/interrupted booking equals the whole-batch result
 
 ## Phase-2 Roadmap
 

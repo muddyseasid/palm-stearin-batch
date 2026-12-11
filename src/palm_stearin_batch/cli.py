@@ -83,6 +83,34 @@ def run_bench(items: int, batches: int) -> dict[str, object]:
     }
 
 
+def run_resume_demo(fragment_size: int, items: int) -> dict[str, object]:
+    """Demonstrate interrupted, out-of-order fragment reporting with whole-batch parity."""
+    auditor = StearinParityAuditor()
+    readings = build_synthetic_slurry_lot("RESUME-DEMO", count=items, seed=2601)
+    parity = auditor.run_resume_parity(
+        readings,
+        lot_key="RESUME-DEMO",
+        target_fragment_size=fragment_size,
+    )
+    return {
+        "command": "resume-demo",
+        **parity.to_dict(),
+    }
+
+
+def run_resume_bench(items: int, fragment_size: int) -> dict[str, object]:
+    """Benchmark resumable sharded booking against the whole-batch time/memory envelope."""
+    auditor = StearinParityAuditor()
+    report = auditor.run_resume_benchmark(
+        total_items=items,
+        target_fragment_size=fragment_size,
+    )
+    return {
+        "command": "resume-bench",
+        **report.to_dict(),
+    }
+
+
 def run_fault_replay(db_path: str) -> tuple[int, dict[str, object]]:
     """Run six-mode parity and rollback/retraction fault-replay verification."""
     auditor = StearinParityAuditor()
@@ -110,6 +138,22 @@ def build_parser() -> argparse.ArgumentParser:
     bench_cmd.add_argument("--items", type=int, default=400, help="Total slurry readings to process.")
     bench_cmd.add_argument("--batches", type=int, default=10, help="Number of sequential micro-batches.")
 
+    resume_demo_cmd = subparsers.add_parser(
+        "resume-demo", help="Demonstrate interrupted out-of-order fragment booking parity."
+    )
+    resume_demo_cmd.add_argument("--items", type=int, default=60, help="Slurry readings in the demo lot.")
+    resume_demo_cmd.add_argument(
+        "--fragment-size", type=int, default=20, help="System target fragment size."
+    )
+
+    resume_bench_cmd = subparsers.add_parser(
+        "resume-bench", help="Benchmark resumable booking against whole-batch time/memory."
+    )
+    resume_bench_cmd.add_argument("--items", type=int, default=1000, help="Total slurry readings.")
+    resume_bench_cmd.add_argument(
+        "--fragment-size", type=int, default=128, help="System target fragment size."
+    )
+
     replay_cmd = subparsers.add_parser("fault-replay", help="Verify parity, retraction, and rollback fencing.")
     replay_cmd.add_argument("--db", default=":memory:", help="SQLite WAL database path for replay.")
 
@@ -135,6 +179,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_bench(items=args.items, batches=args.batches)
         print(json.dumps(payload, indent=2, sort_keys=True))
         return 0
+
+    if args.command == "resume-demo":
+        payload = run_resume_demo(fragment_size=args.fragment_size, items=args.items)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if payload["all_passed"] else 1
+
+    if args.command == "resume-bench":
+        payload = run_resume_bench(items=args.items, fragment_size=args.fragment_size)
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if payload["within_existing_memory_budget"] else 1
 
     if args.command == "fault-replay":
         code, payload = run_fault_replay(db_path=args.db)

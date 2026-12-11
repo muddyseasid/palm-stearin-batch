@@ -104,3 +104,53 @@ class BenchmarkReport:
             "memory_per_item_bytes": round(self.memory_per_item_bytes, 2),
             "bounded_memory_ok": self.bounded_memory_ok,
         }
+
+
+@dataclass(frozen=True)
+class ResumeParityReport:
+    """Verification that fragmented, interrupted, out-of-order booking matches whole batch."""
+
+    lot_key: str
+    total_items: int
+    fragment_count: int
+    full_batch_summary_digest: str
+    resume_summary_digest: str
+    full_batch_weights_digest: str
+    resume_weights_digest: str
+    full_batch_gate_digest: str
+    resume_gate_digest: str
+    frame_digest_matches_full_batch: bool
+    padding_and_cutoff_excluded: bool
+    parity_passed: bool
+    details: dict[str, str]
+
+    @property
+    def all_passed(self) -> bool:
+        """Return True only when every booking invariant matches the whole-batch path."""
+        return (
+            self.parity_passed
+            and self.frame_digest_matches_full_batch
+            and self.padding_and_cutoff_excluded
+            and self.full_batch_summary_digest == self.resume_summary_digest
+            and self.full_batch_weights_digest == self.resume_weights_digest
+            and self.full_batch_gate_digest == self.resume_gate_digest
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize resume parity outcome to a JSON-safe dictionary."""
+        return {
+            "lot_key": self.lot_key,
+            "total_items": self.total_items,
+            "fragment_count": self.fragment_count,
+            "full_batch_summary_digest": self.full_batch_summary_digest,
+            "resume_summary_digest": self.resume_summary_digest,
+            "full_batch_weights_digest": self.full_batch_weights_digest,
+            "resume_weights_digest": self.resume_weights_digest,
+            "full_batch_gate_digest": self.full_batch_gate_digest,
+            "resume_gate_digest": self.resume_gate_digest,
+            "frame_digest_matches_full_batch": self.frame_digest_matches_full_batch,
+            "padding_and_cutoff_excluded": self.padding_and_cutoff_excluded,
+            "parity_passed": self.parity_passed,
+            "all_passed": self.all_passed,
+            "details": dict(self.details),
+        }

@@ -5,7 +5,9 @@ from palm_stearin_batch.stearin_parity_audit.contracts import (
     FaultReplayReport,
     ModeAuditEntry,
     ParityAuditReport,
+    ResumeParityReport,
 )
+from palm_stearin_batch.resume_batch_session import ResumeBenchmarkReport
 from palm_stearin_batch.stearin_parity_audit.service import (
     StearinParityAuditor,
     build_synthetic_slurry_lot,
@@ -16,6 +18,8 @@ __all__ = [
     "FaultReplayReport",
     "ModeAuditEntry",
     "ParityAuditReport",
+    "ResumeBenchmarkReport",
+    "ResumeParityReport",
     "StearinParityAuditor",
     "build_synthetic_slurry_lot",
 ]

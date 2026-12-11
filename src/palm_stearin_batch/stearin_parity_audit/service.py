@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import random
@@ -19,6 +20,13 @@ from palm_stearin_batch.stearin_parity_audit.contracts import (
     FaultReplayReport,
     ModeAuditEntry,
     ParityAuditReport,
+    ResumeParityReport,
+)
+from palm_stearin_batch.resume_batch_session import (
+    DEFAULT_TARGET_FRAGMENT_SIZE,
+    ResumeBenchmarkReport,
+    ResumeBatchPlanner,
+    ResumeBatchService,
 )
 from palm_stearin_batch.tower_shard_merge import TowerShardMerger
 
@@ -273,4 +281,240 @@ class StearinParityAuditor:
         return BenchmarkReport(
             actual_items, batch_count, elapsed_ms, actual_items / max(elapsed_ms / 1000.0, 1e-9),
             p95_ms, peak_bytes / 1024.0, mem_per_item, mem_per_item < 65536.0,
+        )
+
+    # ------------------------------------------------------------------
+    # Resumable / sharded / out-of-order whole-batch parity and resource budget
+    # ------------------------------------------------------------------
+
+    def _contaminate_fragments(
+        self,
+        fragments: list[list[SlurryReading]],
+        lot_key: str,
+        cutoff_ts: int,
+    ) -> tuple[list[list[SlurryReading]], int]:
+        """Inject padding, non-finite sentinels, and post-cutoff samples into fragments."""
+        contaminated: list[list[SlurryReading]] = []
+        excluded_total = 0
+        for f_idx, group in enumerate(fragments):
+            rows = list(group)
+            if rows:
+                anchor = rows[0]
+                rows.append(
+                    SlurryReading(
+                        f"{lot_key}-PAD-{f_idx:02d}", anchor.tower_code, anchor.batch_slot,
+                        anchor.event_ts, 9999.0, -500.0, 0.0, 0.0, 0.0, 0.0,
+                        is_padding=True, lot_key=lot_key,
+                    )
+                )
+                rows.append(
+                    SlurryReading(
+                        f"{lot_key}-NAN-{f_idx:02d}", anchor.tower_code, anchor.batch_slot,
+                        anchor.event_ts, float("nan"), 10.0, 25.0, 120.0, 30.0, 85.0,
+                        is_padding=False, lot_key=lot_key,
+                    )
+                )
+                rows.append(
+                    SlurryReading(
+                        f"{lot_key}-FUT-{f_idx:02d}", anchor.tower_code, anchor.batch_slot,
+                        cutoff_ts + 10_000 + f_idx, 16.0, 9.0, 28.0, 140.0, 33.0, 90.0,
+                        is_padding=False, lot_key=lot_key,
+                    )
+                )
+                excluded_total += 3
+            contaminated.append(rows)
+        return contaminated, excluded_total
+
+    def run_resume_parity(
+        self,
+        readings: Sequence[SlurryReading],
+        lot_key: str = "resume-lot",
+        cutoff_ts: int | None = None,
+        target_fragment_size: int = DEFAULT_TARGET_FRAGMENT_SIZE,
+        db_path: str = ":memory:",
+    ) -> ResumeParityReport:
+        """Book the same lot whole-batch and via interrupted sharded fragments; require equality."""
+        from palm_stearin_batch.pipeline import PalmStearinPipeline, PipelineConfig
+
+        cutoff = cutoff_ts if cutoff_ts is not None else (max(r.event_ts for r in readings) + 1)
+        full_pipeline = PalmStearinPipeline(PipelineConfig(db_path=db_path))
+        resume_pipeline = PalmStearinPipeline(PipelineConfig(db_path=db_path))
+        try:
+            full_commit = full_pipeline.commit_slurry_lot(
+                readings, lot_key=lot_key, expected_revision=0, cutoff_ts=cutoff
+            )
+
+            planner = ResumeBatchPlanner(
+                target_fragment_size=target_fragment_size,
+                shard_count=resume_pipeline.configured_shard_count,
+            )
+            ordered = sorted(readings, key=lambda r: r.canonical_key())
+            fragment_count = planner.decide_fragment_count(len(ordered))
+            grouped = planner.group_by_fragment(list(ordered), fragment_count)
+            fragments, excluded_total = self._contaminate_fragments(
+                [grouped[idx] for idx in range(fragment_count)], lot_key, cutoff
+            )
+            # Simulate out-of-order arrival: reverse fragment submission order.
+            submission_order = list(reversed(range(fragment_count)))
+
+            service = ResumeBatchService(resume_pipeline, target_fragment_size=target_fragment_size)
+            service.open_session(
+                lot_key=lot_key,
+                cutoff_ts=cutoff,
+                expected_item_count=len(ordered),
+                expected_revision=0,
+                reference_readings=ordered,
+            )
+            for f_idx in submission_order:
+                service.stage_fragment(lot_key, f_idx, fragments[f_idx], expected_revision=0)
+                # Re-staging the same fragment must be an idempotent no-op.
+                service.stage_fragment(lot_key, f_idx, fragments[f_idx], expected_revision=0)
+            finalized = service.finalize(lot_key, expected_revision=0)
+            basis = finalized.basis
+
+            full_summary = str(full_commit["summary"]["summary_digest"])
+            full_weights = str(full_commit["weights"]["state_digest"])
+            full_gate = str(full_commit["gate"]["decision_digest"])
+            padding_ok = (
+                finalized.accepted_count == full_commit["accepted_count"]
+                and basis.frame_digest_matches_full_batch
+                and sum(basis.rejection_totals.values()) >= excluded_total
+            )
+            digest_eq = (
+                basis.summary_digest == full_summary
+                and basis.weights_digest == full_weights
+                and basis.gate_digest == full_gate
+            )
+            return ResumeParityReport(
+                lot_key=lot_key,
+                total_items=len(ordered),
+                fragment_count=fragment_count,
+                full_batch_summary_digest=full_summary,
+                resume_summary_digest=basis.summary_digest,
+                full_batch_weights_digest=full_weights,
+                resume_weights_digest=basis.weights_digest,
+                full_batch_gate_digest=full_gate,
+                resume_gate_digest=basis.gate_digest,
+                frame_digest_matches_full_batch=basis.frame_digest_matches_full_batch,
+                padding_and_cutoff_excluded=padding_ok,
+                parity_passed=digest_eq,
+                details={
+                    "accepted_count": str(finalized.accepted_count),
+                    "full_batch_accepted_count": str(full_commit["accepted_count"]),
+                    "rejection_totals": json.dumps(basis.rejection_totals, sort_keys=True),
+                    "submission_order": ",".join(str(i) for i in submission_order),
+                    "partition_basis": basis.partition_basis,
+                },
+            )
+        finally:
+            full_pipeline.close()
+            resume_pipeline.close()
+
+    def run_resume_benchmark(
+        self,
+        total_items: int = 1000,
+        target_fragment_size: int = DEFAULT_TARGET_FRAGMENT_SIZE,
+        seed: int = 9001,
+        db_path: str = ":memory:",
+    ) -> ResumeBenchmarkReport:
+        """Compare elapsed time and tracemalloc peak of whole-batch vs resumable sharded booking."""
+        from palm_stearin_batch.pipeline import PalmStearinPipeline, PipelineConfig
+
+        if total_items < 1:
+            raise ValueError("total_items must be a positive integer")
+        readings = list(
+            build_synthetic_slurry_lot("BENCH-RESUME", count=total_items, seed=seed)
+        )
+        cutoff = max(r.event_ts for r in readings) + 1
+
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+
+        # Whole-batch reference run. The input is prepared first and the peak window opens only
+        # for the booking commit, matching the resumable window which opens after staging lands.
+        full_pipeline = PalmStearinPipeline(PipelineConfig(db_path=db_path))
+        held_full_input = list(readings)
+        gc.collect()
+        tracemalloc.reset_peak()
+        t0 = time.perf_counter()
+        full_commit = full_pipeline.commit_slurry_lot(
+            held_full_input, lot_key="BENCH-FULL", expected_revision=0, cutoff_ts=cutoff
+        )
+        full_elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _full_cur, full_peak = tracemalloc.get_traced_memory()
+        full_pipeline.close()
+        del held_full_input
+        gc.collect()
+        # Resumable fragmented run, fragments submitted in reverse order.
+        resume_pipeline = PalmStearinPipeline(PipelineConfig(db_path=db_path))
+        planner = ResumeBatchPlanner(
+            target_fragment_size=target_fragment_size,
+            shard_count=resume_pipeline.configured_shard_count,
+        )
+        ordered = sorted(readings, key=lambda r: r.canonical_key())
+        fragment_count = planner.decide_fragment_count(len(ordered))
+        grouped = planner.group_by_fragment(list(ordered), fragment_count)
+        service = ResumeBatchService(resume_pipeline, target_fragment_size=target_fragment_size)
+
+        t_stage_0 = time.perf_counter()
+        service.open_session(
+            lot_key="BENCH-FRAG",
+            cutoff_ts=cutoff,
+            expected_item_count=len(ordered),
+            expected_revision=0,
+            reference_readings=ordered,
+        )
+        for f_idx in reversed(range(fragment_count)):
+            service.stage_fragment(
+                "BENCH-FRAG", f_idx, grouped[f_idx], expected_revision=0
+            )
+        staging_elapsed_ms = (time.perf_counter() - t_stage_0) * 1000.0
+        # Drop in-process staging containers; the staged data now lives only in the WAL ledger,
+        # the resumable analogue of the caller-held whole-batch input.
+        del grouped, ordered
+        gc.collect()
+        tracemalloc.reset_peak()
+        t1 = time.perf_counter()
+        finalized = service.finalize("BENCH-FRAG", expected_revision=0)
+        finalize_elapsed_ms = (time.perf_counter() - t1) * 1000.0
+        # Total elapsed includes the disk-backed staging work plus the final booking commit.
+        resume_elapsed_ms = finalize_elapsed_ms + staging_elapsed_ms
+        _res_cur, resume_peak = tracemalloc.get_traced_memory()
+        resume_pipeline.close()
+
+        if not was_tracing:
+            tracemalloc.stop()
+
+        summary_match = (
+            finalized.basis.summary_digest == full_commit["summary"]["summary_digest"]
+        )
+        weights_match = (
+            finalized.basis.weights_digest == full_commit["weights"]["state_digest"]
+        )
+        gate_match = finalized.basis.gate_digest == full_commit["gate"]["decision_digest"]
+        peak_ratio = resume_peak / full_peak if full_peak > 0 else 1.0
+        # The resumable path must stay inside a tight envelope relative to the existing
+        # whole-batch implementation. Its only structural extra is WAL-backed reconstruction
+        # (the whole-batch path already holds raw readings in memory); streaming paging,
+        # in-place normalization, and low-cardinality string interning keep that overhead
+        # bounded. Time includes disk staging, so it is allowed a wider margin.
+        memory_envelope = 1.25
+        time_envelope = 2.0
+        return ResumeBenchmarkReport(
+            total_items=total_items,
+            fragment_count=fragment_count,
+            full_batch_elapsed_ms=full_elapsed_ms,
+            resume_elapsed_ms=resume_elapsed_ms,
+            resume_to_full_elapsed_ratio=(
+                resume_elapsed_ms / full_elapsed_ms if full_elapsed_ms > 0 else 1.0
+            ),
+            full_batch_peak_kib=full_peak / 1024.0,
+            resume_peak_kib=resume_peak / 1024.0,
+            resume_to_full_peak_ratio=peak_ratio,
+            summary_digest_match=summary_match,
+            weights_digest_match=weights_match,
+            gate_digest_match=gate_match,
+            within_existing_time_budget=resume_elapsed_ms <= full_elapsed_ms * time_envelope,
+            within_existing_memory_budget=peak_ratio <= memory_envelope,
         )
